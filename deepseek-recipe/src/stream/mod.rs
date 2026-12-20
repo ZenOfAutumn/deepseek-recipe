@@ -50,46 +50,43 @@ impl std::fmt::Display for StreamError {
 
 impl std::error::Error for StreamError {}
 
-/// A parsed piece of model output, before conversion into protocol response
-/// chunks.
+/// 模型输出的已解析片段，尚未转换为协议响应 chunk。
 ///
-/// Unless the stream ends with a [`StreamError`], [`StreamProcessor`] produces
-/// `Start` first and `Finish` last, each exactly once. A tool call produces
-/// `ToolCallBegin`, then `ToolCallNamed`, then zero or more
-/// `ToolCallArgumentsDelta` chunks; output truncated inside a tool call ends
-/// that sequence early.
+/// 除非流以 [`StreamError`] 结束，[`StreamProcessor`] 会最先产出 `Start`、
+/// 最后产出 `Finish`，且各只出现一次。一次工具调用依次产出
+/// `ToolCallBegin`、`ToolCallNamed`，以及零个或多个
+/// `ToolCallArgumentsDelta`；如果在工具调用中途被截断，该序列会提前结束。
 ///
-/// `logprobs` holds the log probabilities of the tokens of the decoded text the
-/// content comes from. Content split from one decoded text carries the log
-/// probabilities of the whole text.
+/// `logprobs` 是内容所属已解码文本的 token 的 log probability。从同一段
+/// 已解码文本拆分出的内容，会携带整段文本的 log probability。
 #[derive(Debug, Clone, PartialEq)]
 pub enum OutputChunk {
-    /// Output begins.
+    /// 输出开始。
     Start {
         system_fingerprint: Option<String>,
         prompt_usage: PromptUsage,
     },
-    /// Answer content.
+    /// 答案内容。
     Content {
         content: String,
         logprobs: Option<Arc<[TokenLogprob]>>,
     },
-    /// Reasoning content.
+    /// 推理（思考）内容。
     Reasoning {
         content: String,
         logprobs: Option<Arc<[TokenLogprob]>>,
     },
-    /// An `invoke` tag opened a tool call; its tool name is not complete yet.
+    /// `invoke` 标签打开了一次工具调用，但工具名尚未完整。
     ToolCallBegin,
-    /// The tool name of the open tool call is complete. The arguments follow
-    /// in [`ToolCallArgumentsDelta`](Self::ToolCallArgumentsDelta) chunks.
+    /// 当前工具调用的工具名已完整，参数随后通过
+    /// [`ToolCallArgumentsDelta`](Self::ToolCallArgumentsDelta) chunk 给出。
     ToolCallNamed { tool_name: String },
-    /// A piece of the JSON arguments of the open tool call.
+    /// 当前工具调用 JSON 参数的一个片段。
     ToolCallArgumentsDelta { arguments: String },
-    /// Output ends.
+    /// 输出结束。
     Finish {
         finish_reason: FinishReason,
-        /// The matched stop sequence, when one ended output.
+        /// 结束输出的匹配停用词。
         stop_sequence: Option<String>,
         completion_usage: CompletionUsage,
     },

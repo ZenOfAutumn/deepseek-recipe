@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use deepseek_recipe_core::special_tokens::{SpecialTokens, default_special_tokens};
+use deepseek_recipe_core::special_tokens::{default_special_tokens, SpecialTokens};
 
 use super::ConversionError;
 
