@@ -15,7 +15,20 @@ use super::output_parser::{
 };
 use super::{ChunkGenerator, OutputChunk, StreamError};
 
-/// Parse inference chunks and produce protocol response chunks.
+/// 流式处理核心：消费推理后端产出的 [`InferenceChunk`] 流，解析后通过协议
+/// 生成器产出协议响应 chunk。
+///
+/// 它串联了以下几个环节：
+/// 1. 将 [`InferenceChunk`] 中的 `Text` 直接作为文本，或对 `Tokens` 用可选的分词
+///    器增量解码（[`StreamDecoder`]）；
+/// 2. 将解码出的文本交给解析器（[`OutputParser`]）按 [`ParsingOptions`] 识别
+///    思考内容、答案内容、工具调用与 JSON 输出，并处理停用词；
+/// 3. 把解析出的 [`OutputChunk`] 交给 protocol chunk 生成器 `G`，转换为对应协议的
+///    响应 chunk（如 SSE 事件）；
+/// 4. 在流结束时统计 `prompt_usage` 与 `completion_usage`（含思考 token 数），
+///    并汇总最终的 [`FinishReason`]。
+///
+/// 泛型 `G` 为协议 chunk 生成器，需实现 [`ChunkGenerator`]。
 pub struct StreamProcessor<G> {
     generator: G,
     options: ParsingOptions,
@@ -26,7 +39,12 @@ impl<G> StreamProcessor<G>
 where
     G: ChunkGenerator,
 {
-    /// Combine a protocol chunk generator with output parsing options.
+    /// 将协议 chunk 生成器与输出解析选项组合为一个流处理器。
+    ///
+    /// `generator` 负责把 [`OutputChunk`] 转成具体协议的响应 chunk，`options`
+    /// 决定如何解析模型输出（工具调用、JSON、思考模式、停用词等）。
+    /// 此时尚未配置分词器，如需处理 [`InferenceChunk::Tokens`]，需链式调用
+    /// [`with_tokenizer`](Self::with_tokenizer)。
     pub fn new(generator: G, options: ParsingOptions) -> Self {
         Self {
             generator,
@@ -35,43 +53,55 @@ where
         }
     }
 
-    /// Decode the token IDs of [`InferenceChunk::Tokens`] with `tokenizer`.
+    /// 为处理器附加分词器，用于解码 [`InferenceChunk::Tokens`] 中的 token ID。
     ///
-    /// Each special token, as [`StreamTokenizer::is_special_token`] reports
-    /// it, is decoded as its own piece, so that the output parser recognizes
-    /// `</think>` and the DSML tags only as tokens; the same text spelled with
-    /// plain tokens is content. Text chunks carry no token boundaries, so
-    /// their markers match by spelling.
+    /// `tokenizer` 通过 [`StreamTokenizer::is_special_token`] 区分特殊 token；
+    /// 每个特殊 token 会被单独解码为一段，因此输出解析器能识别 `</think>`
+    /// 和 DSML 标签（仅当它们以特殊 token 出现时）；用普通 token 拼出的相同
+    /// 文本仍被视为普通内容。而 `Text` chunk 没有 token 边界，其标记仅按字面
+    /// 拼写匹配。
     ///
-    /// Token IDs that contribute text count as completion tokens, including the
-    /// token IDs buffered while a multi-token character was incomplete. Token
-    /// IDs still buffered at the end of input contribute neither text nor
-    /// completion usage. Without a tokenizer, a `Tokens` chunk fails
-    /// the stream with [`StreamError::MissingTokenizer`]. In thinking mode, the
-    /// tokenizer also counts the reasoning tokens of the emitted reasoning
-    /// content.
+    /// 用量计数规则：
+    /// - 产生了文本的 token ID 计入 completion token，包括因多字节字符不完整而
+    ///   被缓冲的 token ID；
+    /// - 输入结束时仍被缓冲、未产生文本的 token ID 既不计文本也不计 usage；
+    /// - 未附加分词器时，收到 `Tokens` chunk 会以
+    ///   [`StreamError::MissingTokenizer`] 终止流；
+    /// - 处于思考模式时，分词器还会统计已输出思考内容对应的 `reasoning_tokens`。
     pub fn with_tokenizer(mut self, tokenizer: impl StreamTokenizer + 'static) -> Self {
         self.decoder = Some(StreamDecoder::new(Box::new(tokenizer)));
         self
     }
 
-    /// Consume inference chunks until a finish chunk, a matched stop sequence,
-    /// or the end of `inference`, and produce protocol response chunks.
+    /// 消费推理 chunk 流并产出协议响应 chunk，直到收到 `Finish` chunk、匹配到
+    /// 停用词或 `inference` 流结束为止。
     ///
-    /// A ready chunk received before output starts supplies the initial prompt
-    /// usage and fingerprint. Without it, the start chunk uses zero prompt usage
-    /// and no fingerprint. Later ready chunks do not update emitted metadata.
-    /// Completion usage accumulates each processed chunk's token count, including
-    /// the entire chunk containing a stop sequence; later chunks are not read.
+    /// 返回一个流：每个元素是协议 chunk 或错误。流处理器会在首个 `Ready`
+    /// chunk、首个输出片段或（两者均未收到时）`Finish` 处发出 `Start`；
+    /// 在输出结束时冲刷解析器的缓冲内容，并以 `Finish` chunk（包含最终
+    /// [`FinishReason`] 和用量）结束。
+    ///
+    /// 元信息与用量：
+    /// - 输出开始前收到的 `Ready` 提供初始 `prompt_usage` 和
+    ///   `system_fingerprint`；若未收到，`Start` 中的 prompt usage 为零、指纹为空；
+    /// - 之后收到的 `Ready` 不会再更新已发出的元信息；
+    /// - `completion_usage` 累加每个已处理 chunk 的 token 数，包括包含停用词的
+    ///   整个 chunk；停用词之后的 chunk 不再被读取；
+    /// - 收到 `Finish` chunk 后，处理器还会冲刷解析器缓冲内容；此时若之前已有工具
+    ///   调用命名，则后端 `Stop` 会被上报为 [`FinishReason::ToolCalls`]，否则为
+    ///   [`FinishReason::Stop`]；匹配到停用词时优先上报
+    ///   [`FinishReason::StopSequence`]；未收到 `Finish` chunk 则为
+    ///   [`FinishReason::EndOfStream`]。
     ///
     /// # Errors
     ///
-    /// The stream yields one [`StreamError`] and ends, without a finish chunk,
-    /// when a `Tokens` chunk arrives without a tokenizer
-    /// ([`StreamError::MissingTokenizer`]), the tokenizer fails to decode
-    /// ([`StreamError::Decode`]), or a `Tokens` chunk carries a log probability
-    /// count that differs from its token ID count
-    /// ([`StreamError::LogprobCountMismatch`]).
+    /// 以下情况会先向流产出一个 [`StreamError`] 然后结束（不会产出 `Finish`
+    /// chunk）：
+    /// - 收到 `Tokens` chunk 但未附加分词器
+    ///   （[`StreamError::MissingTokenizer`]）；
+    /// - 分词器解码失败（[`StreamError::Decode`]）；
+    /// - `Tokens` chunk 携带的 log probability 数量与 token ID 数量不一致
+    ///   （[`StreamError::LogprobCountMismatch`]）。
     pub fn into_protocol_stream(
         self,
         inference: impl Stream<Item = InferenceChunk> + Send,
@@ -79,32 +109,41 @@ where
     where
         G::Chunk: Send,
     {
+        // 取出生成器、解析选项与可选分词器，移入返回的 stream 中。
         let mut generator = self.generator;
         let options = self.options;
+        // 配置了 thinking_initial_stage 即为思考模式，结束时需要统计 reasoning_tokens。
         let thinking_mode = options.thinking_initial_stage.is_some();
         let mut decoder = self.decoder;
         stream! {
             let mut inference = pin!(inference);
+            // 解析器内部维护阶段状态机（Content/Reasoning/Json/ToolCalls 等）。
             let mut parser = OutputParser::new(options);
+            // 缓冲尚未完全分配给解析动作的输出文本，并暂存工具名/停用词等。
             let mut pending = PendingOutput::new();
 
+            // 是否已经向协议生成器发出过 Start chunk。
             let mut started = false;
+            // 输入侧与输出侧 token 用量，以及后端上报的结束原因。
             let mut prompt_usage = PromptUsage::default();
             let mut completion_usage = CompletionUsage::default();
             let mut backend_finish_reason = None;
-            // The finish reason is decided after the parser's final flush.
-            // Record whether a tool call was named by the time the backend
-            // finished, so that what the flush emits afterwards does not turn
-            // `stop` into `tool_calls`.
+            // 结束原因需等解析器完成最后的 flush 后才确定。
+            // 记录后端停止时是否已命名过工具调用，避免 flush 阶段新解析出的工具调用
+            // 把 `stop` 误改成 `tool_calls`。
             let mut had_tool_calls_at_finish = false;
             let mut stop_sequence = None;
 
+            // 主循环：逐个消费后端推理 chunk。
             while let Some(chunk) = inference.next().await {
+                // 把 chunk 转成待解析的输出片段；Ready/Finish 属于控制信息，
+                // 直接处理或结束循环，不产生 OutputPiece。
                 let pieces = match chunk {
                     InferenceChunk::Ready {
                         system_fingerprint,
                         prompt_usage: ready_usage,
                     } => {
+                        // Ready 提供输入侧用量与指纹，并可能触发 Start 的发出。
                         prompt_usage = ready_usage;
                         if !started {
                             let start = OutputChunk::Start { system_fingerprint, prompt_usage };
@@ -113,9 +152,11 @@ where
                             }
                             started = true;
                         }
+                        // Ready 本身不参与输出解析，继续读下一个 chunk。
                         continue;
                     }
                     InferenceChunk::Finish { finish_reason } => {
+                        // 后端报告结束；若之前还没发过 Start 则补发。
                         if !started {
                             let start = OutputChunk::Start {
                                 system_fingerprint: None,
@@ -126,6 +167,7 @@ where
                             }
                             started = true;
                         }
+                        // 记录后端结束原因与当时的工具调用状态，跳出主循环。
                         backend_finish_reason = Some(finish_reason);
                         had_tool_calls_at_finish = pending.has_tool_calls;
                         break;
@@ -134,16 +176,19 @@ where
                         content,
                         token_count,
                     } => vec![OutputPiece {
+                        // 文本 chunk：无 token 边界、无 logprobs，直接作为 Text 类片段。
                         content,
                         token_count,
                         logprobs: None,
                         kind: ChunkKind::Text,
                     }],
                     InferenceChunk::Tokens { token_ids, logprobs } => {
+                        // Tokens chunk 必须配置分词器才能解码。
                         let Some(decoder) = decoder.as_mut() else {
                             yield Err(StreamError::MissingTokenizer);
                             return;
                         };
+                        // 增量解码 token ID；跨 chunk 的多字节字符会被缓冲。
                         match decoder.decode_incrementally(&token_ids, logprobs) {
                             Ok(decoded) => decoded
                                 .into_iter()
@@ -151,6 +196,8 @@ where
                                     content: decoded.content,
                                     token_count: decoded.token_count,
                                     logprobs: decoded.logprobs.map(Arc::from),
+                                    // 区分来自特殊 token 还是普通 token 的文本，
+                                    // 用于解析时判断 </think> / DSML 是否按特殊 token 匹配。
                                     kind: if decoded.is_special_token {
                                         ChunkKind::SpecialToken
                                     } else {
@@ -159,15 +206,18 @@ where
                                 })
                                 .collect(),
                             Err(error) => {
+                                // 解码失败（如 logprob 数量不匹配）直接以错误结束流。
                                 yield Err(error);
                                 return;
                             }
                         }
                     }
                 };
+                // 解码后可能没有任何新文本（例如只缓冲了半个多字节字符），跳过。
                 if pieces.is_empty() {
                     continue;
                 }
+                // 首个实际输出片段到达，补发 Start。
                 if !started {
                     let start = OutputChunk::Start { system_fingerprint: None, prompt_usage };
                     for protocol_chunk in generator.generate(start).await {
@@ -175,6 +225,8 @@ where
                     }
                     started = true;
                 }
+                // 逐段解析：先计入 completion token，再交给解析器得到动作，
+                // 由 pending 把动作应用到缓冲文本并生成 OutputChunk/协议 chunk。
                 for piece in pieces {
                     completion_usage.completion_tokens += piece.token_count;
                     let actions = parser.feed(&piece.content, piece.kind);
@@ -182,26 +234,31 @@ where
                     for protocol_chunk in pending.apply_actions(actions, &mut generator).await {
                         yield Ok(protocol_chunk);
                     }
+                    // 若匹配到停用词，完成当前 chunk 的处理后提前结束。
                     stop_sequence = pending.take_stop_sequence();
                     if stop_sequence.is_some() {
                         break;
                     }
                 }
+                // 匹配到停用词时不再读取后续 chunk。
                 if stop_sequence.is_some() {
                     break;
                 }
             }
 
+            // 未能收到任何输出（如流直接结束）时仍要补发 Start，保证协议完整。
             if !started {
                 let start = OutputChunk::Start { system_fingerprint: None, prompt_usage };
                 for protocol_chunk in generator.generate(start).await {
                     yield Ok(protocol_chunk);
                 }
             }
+            // 输入结束：冲刷解析器中仍缓冲的字节（如未完成的标记按普通文本输出）。
             let actions = parser.finish();
             for protocol_chunk in pending.apply_actions(actions, &mut generator).await {
                 yield Ok(protocol_chunk);
             }
+            // 推导最终结束原因：优先停用词，其次按后端原因并结合工具调用状态。
             let finish_reason = if stop_sequence.is_some() {
                 FinishReason::StopSequence
             } else {
@@ -215,11 +272,13 @@ where
                     None => FinishReason::EndOfStream,
                 }
             };
+            // 思考模式下用分词器统计已输出思考内容的 token 数。
             if thinking_mode {
                 completion_usage.reasoning_tokens = decoder.as_ref().and_then(|decoder| {
                     decoder.tokenizer().count_tokens(&pending.reasoning_content)
                 });
             }
+            // 发出最终的 Finish chunk，包含结束原因、停用词与用量统计。
             let finish = OutputChunk::Finish {
                 finish_reason,
                 stop_sequence,

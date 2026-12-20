@@ -4,13 +4,21 @@ use serde::{Deserialize, Serialize, Serializer};
 
 pub use crate::protocol::reasoning::RequestReasoningEffort;
 
-/// A Responses request with text and image input and client tools.
+/// OpenAI Responses 协议请求，支持文本与图片输入以及客户端工具。
 ///
-/// Unknown top-level fields, including `include`, are ignored. Conversion
-/// resolves the model version through
-/// [`ConversionOptions::model_versions_by_name`]; inference execution, tool
-/// execution, server tools, and encrypted reasoning recovery belong to the
-/// caller.
+/// 它是 [`ProtocolRequest`](crate::request::ProtocolRequest) 在 Responses 协议下的
+/// 实现：由 `convert` 校验后转换为与协议无关的 `ConversationRequest`。
+///
+/// - 未知的顶层字段（包括 `include`）会被忽略；
+/// - 转换时通过
+///   [`ConversionOptions::model_versions_by_name`] 按 `model` 名称解析模型版本；
+/// - 推理执行、工具执行、服务端工具（server tools）以及加密推理状态恢复均由
+///   调用方负责；
+/// - `input` 可为字符串或输入项列表，输入项支持消息、函数调用/输出、推理项、
+///   自定义工具调用/输出、工具搜索调用/输出等，其余不支持的项会被忽略或拒绝；
+/// - `instructions`、`max_output_tokens`、`reasoning`、`text`、`tool_choice`、
+///   `tools`、`top_logprobs`、`temperature`、`top_p` 等字段参与转换；
+/// - `user` 不参与转换，仅由 [`ResponsesRequest::echo`] 原样回报。
 ///
 /// [`ConversionOptions::model_versions_by_name`]:
 ///     crate::request::ConversionOptions::model_versions_by_name

@@ -4,15 +4,23 @@ use serde::Serialize;
 
 use crate::stream::ChunkGenerator;
 
-/// A protocol response that can accumulate the chunks of its chunk generator.
+/// 协议响应：既可流式产出 chunk，也可将这些 chunk 累加为完整响应对象。
+///
+/// 它对应 [`ProtocolRequest`](crate::request::ProtocolRequest) 的
+/// `Response` 关联类型。实现者需定义本协议的 chunk 生成器类型，并通过
+/// [`Accumulate`] 实现把逐个到达的 chunk 合并成完整响应（续接
+/// `StreamProcessor` 产出的流式内容）；同时可按需提供 SSE 事件名与结束标记。
 pub trait ProtocolResponse:
     'static + Send + Serialize + Accumulate<<Self::ChunkGenerator as ChunkGenerator>::Chunk>
 {
-    /// Generator for this protocol's response chunks.
+    /// 本协议响应 chunk 的生成器。
     type ChunkGenerator: ChunkGenerator;
 
-    /// Construct a response with caller-supplied identity and input token usage.
-    /// `created` is a Unix timestamp in seconds.
+    /// 使用调用方提供的标识与输入 token 用量构造一个响应对象。
+    ///
+    /// `id` 为响应 ID，`model` 为响应中上报的模型名，`created` 为 Unix
+    /// 时间戳（秒），`prompt_tokens` 与 `prompt_cache_hit_tokens` 为输入侧
+    /// token 用量及其缓存命中数。
     fn new(
         id: String,
         model: String,
@@ -21,16 +29,15 @@ pub trait ProtocolResponse:
         prompt_cache_hit_tokens: usize,
     ) -> Self;
 
-    /// Return the SSE event name of `chunk`, or `None` for an unnamed data
-    /// event.
+    /// 返回 `chunk` 对应的 SSE 事件名；返回 `None` 表示该 SSE 数据事件不带事件名。
     fn sse_event_name(
         _chunk: &<Self::ChunkGenerator as ChunkGenerator>::Chunk,
     ) -> Option<&'static str> {
         None
     }
 
-    /// Return the data of the final SSE message, such as `[DONE]`, when the
-    /// protocol ends its stream with one.
+    /// 若本协议以一条结束消息收尾（如 `[DONE]`），返回该消息的数据；
+    /// 默认返回 `None`，表示没有结束消息。
     fn sse_done_data() -> Option<String> {
         None
     }

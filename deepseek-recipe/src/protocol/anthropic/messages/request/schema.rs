@@ -4,15 +4,21 @@ use serde::Deserialize;
 
 pub use crate::protocol::reasoning::{RequestReasoningEffort, ThinkingType};
 
-/// An Anthropic Messages request. Unknown top-level fields are ignored.
+/// Anthropic Messages 协议请求，未知的顶层字段会被忽略。
 ///
-/// Conversion resolves the model version through
-/// [`ConversionOptions::model_versions_by_name`]; inference execution, tool
-/// execution, and usage accounting belong to the caller. Images are supported.
-/// Document blocks become the text
-/// `[Unsupported document type: {media_type}]`; their contents are discarded.
-/// `web_search` server tools are rejected by default; see
-/// [`crate::request::WebSearchBehavior`].
+/// 它是 [`ProtocolRequest`](crate::request::ProtocolRequest) 在 Messages 协议下的
+/// 实现：由 `convert` 校验后转换为与协议无关的 `ConversationRequest`。
+///
+/// - 转换时通过
+///   [`ConversionOptions::model_versions_by_name`] 按 `model` 名称解析模型版本；
+/// - 推理执行、工具执行以及 token 用量统计由调用方负责；
+/// - 支持图片输入；文档块会被转为文本 `[Unsupported document type: {media_type}]`，
+///   其内容会被丢弃；
+/// - `web_search` 服务端工具默认被拒绝，行为可通过
+///   [`crate::request::WebSearchBehavior`] 调整；
+/// - `system` 可以是字符串或文本块列表；`messages` 支持 user/assistant/system 角色，
+///   `stop_sequences`、`tools`、`tool_choice`、`thinking`、`output_config` 等字段
+///   参与转换，`metadata` 仅在反序列化时校验、转换时忽略。
 ///
 /// [`ConversionOptions::model_versions_by_name`]:
 ///     crate::request::ConversionOptions::model_versions_by_name

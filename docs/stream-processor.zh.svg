@@ -1,0 +1,485 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1600" height="900" viewBox="0 0 1600 900" xml:lang="zh-CN" role="group" aria-labelledby="title desc">
+  <title id="title">StreamProcessor：从推理分片到协议输出</title>
+  <desc id="desc">三条独立的 Chat Completions 请求，50 秒循环。第一幕演示 Text 跨包拼出思考结束标记；第二幕用 DeepSeek V4.1 词表比较普通 token 与特殊 token；第三幕逐步生成 weather 工具调用、参数增量和结束帧。右栏为按发送顺序保留的字段摘录。用浏览器单独打开后可暂停、点击或拖动时间轴，方向键微调半秒。</desc>
+  <style><![CDATA[
+    @media screen { svg:root { width:100%; height:100%; background:#f4f7fb } }
+    text { font: 21px 'Helvetica Neue',Arial,'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC',sans-serif; fill:#142c44 }
+    .mono { font-family:Menlo,Consolas,'Liberation Mono','DejaVu Sans Mono','PingFang SC','Hiragino Sans GB','Microsoft YaHei',monospace }
+    .b { font-weight:700 } .h1 { font-size:42px; font-weight:750; letter-spacing:-1.5px }
+    .h2 { font-size:34px; font-weight:700 } .lg { font-size:26px; font-weight:650 }
+    .md { font-size:23px } .sm { font-size:19px } .xs { font-size:17px } .tiny { font-size:16px }
+    .mid { text-anchor:middle } .end { text-anchor:end } .dim { fill:#5c7085 } .blue { fill:#215bd3 }
+    .purple { fill:#7747bc } .green { fill:#007863 } .amber { fill:#9a5b03 } .tool { fill:#b34724 }
+    .white { fill:#f6faff } .hint { fill:#adc1d4 } .mint { fill:#6de6c5 } .lilac { fill:#d6bbff }
+    .gold { fill:#ffcf75 } .peach { fill:#ffad88 } .line { stroke:#dce4ed; stroke-width:1.5 }
+    .wire { fill:none; stroke:currentColor; stroke-width:2.5; stroke-linecap:round; stroke-linejoin:round }
+    .out text { font-family:Menlo,Consolas,'Liberation Mono','DejaVu Sans Mono','PingFang SC','Hiragino Sans GB','Microsoft YaHei',monospace; font-size:20px }
+    .out .sm { font-size:18px } .out .lg { font-size:24px; font-weight:600 }
+    /* 所有轨道共用 50 秒时钟。每 2% 是 1 秒，切幕时同时清空输入、解析状态和输出。 */
+    .cut,.move { animation-duration:50s; animation-iteration-count:infinite; animation-timing-function:linear }
+    .cut { opacity:0; animation-timing-function:step-end } .first { opacity:1 }
+    @keyframes flow { 0% {opacity:1} 90%,100% {opacity:0} }
+    @keyframes text { 0% {opacity:1} 30%,100% {opacity:0} }
+    @keyframes tokens { 0% {opacity:0} 30% {opacity:1} 60%,100% {opacity:0} }
+    @keyframes tools { 0% {opacity:0} 60% {opacity:1} 90%,100% {opacity:0} }
+    @keyframes summary { 0% {opacity:0} 90%,100% {opacity:1} }
+    @keyframes ready { 0% {opacity:1} 5%,100% {opacity:0} }
+    @keyframes prefix { 0% {opacity:0} 5% {opacity:1} 13%,100% {opacity:0} }
+    @keyframes joined { 0% {opacity:0} 13% {opacity:1} 23%,100% {opacity:0} }
+    @keyframes textEnd { 0% {opacity:0} 23% {opacity:1} 30%,100% {opacity:0} }
+    @keyframes byteOne { 0% {opacity:0} 30% {opacity:1} 36%,100% {opacity:0} }
+    @keyframes byteTwo { 0% {opacity:0} 36% {opacity:1} 42%,100% {opacity:0} }
+    @keyframes plain { 0% {opacity:0} 42% {opacity:1} 49%,100% {opacity:0} }
+    @keyframes special { 0% {opacity:0} 49% {opacity:1} 55%,100% {opacity:0} }
+    @keyframes tokenEnd { 0% {opacity:0} 55% {opacity:1} 60%,100% {opacity:0} }
+    @keyframes nameStart { 0% {opacity:0} 60% {opacity:1} 67%,100% {opacity:0} }
+    @keyframes nameEnd { 0% {opacity:0} 67% {opacity:1} 74%,100% {opacity:0} }
+    @keyframes args { 0% {opacity:0} 74% {opacity:1} 83%,100% {opacity:0} }
+    @keyframes toolEnd { 0% {opacity:0} 83% {opacity:1} 90%,100% {opacity:0} }
+    /* 右栏只在生成器真正产出协议分片时追加记录。 */
+    @keyframes wait { 0% {opacity:0} 5%,30%,60% {opacity:1} 13%,36%,67%,100% {opacity:0} }
+    @keyframes reasonA { 0%,16% {opacity:0} 17%,100% {opacity:1} }
+    @keyframes contentA { 0%,19% {opacity:0} 20%,100% {opacity:1} }
+    @keyframes stopA { 0%,24% {opacity:0} 25%,100% {opacity:1} }
+    @keyframes good { 0%,38% {opacity:0} 39%,100% {opacity:1} }
+    @keyframes literal { 0%,44% {opacity:0} 45%,100% {opacity:1} }
+    @keyframes contentB { 0%,51% {opacity:0} 52%,100% {opacity:1} }
+    @keyframes stopB { 0%,56% {opacity:0} 57%,100% {opacity:1} }
+    @keyframes toolName { 0%,69% {opacity:0} 70%,100% {opacity:1} }
+    @keyframes emptyArgs { 0% {opacity:0} 70% {opacity:1} 75%,100% {opacity:0} }
+    @keyframes objectOpen { 0% {opacity:0} 75%,100% {opacity:1} }
+    @keyframes argKey { 0% {opacity:0} 76%,100% {opacity:1} }
+    @keyframes keySeparator { 0% {opacity:0} 77%,100% {opacity:1} }
+    @keyframes stringOpen { 0% {opacity:0} 78%,100% {opacity:1} }
+    @keyframes argValue { 0% {opacity:0} 79%,100% {opacity:1} }
+    @keyframes stringClose { 0% {opacity:0} 80%,100% {opacity:1} }
+    @keyframes objectClose { 0% {opacity:0} 81%,100% {opacity:1} }
+    @keyframes stopC { 0%,84% {opacity:0} 85%,100% {opacity:1} }
+    @keyframes leftIn { 0%,5%,13%,23%,30%,36%,42%,49%,55%,60%,67%,74%,83% {transform:translateX(0);opacity:1;animation-timing-function:ease-out} 1.5%,6.5%,14.5%,24.5%,31.5%,37.5%,43.5%,50.5%,56.5%,61.5%,68.5%,75.5%,84.5%,100% {transform:translateX(48px);opacity:0;animation-timing-function:step-end} }
+    @keyframes rightOut { 0% {opacity:0;animation-timing-function:step-end} 1%,15.6%,18.6%,23.6%,37.6%,43.6%,50.6%,55.6%,68.6%,74.2%,75.2%,76.2%,77.2%,78.2%,79.2%,80.2%,83.6% {transform:translateX(0);opacity:1} 2.2%,16.9%,19.9%,24.9%,38.9%,44.9%,51.9%,56.9%,69.9%,75%,76%,77%,78%,79%,80%,81%,84.9%,100% {transform:translateX(48px);opacity:0;animation-timing-function:step-end} }
+    @keyframes merge { 0%,13%,36%,67% {transform:translateX(70px);opacity:0} 15%,38%,69% {transform:translateX(0);opacity:1;animation-timing-function:step-end} 100% {transform:translateX(0);opacity:1} }
+    @keyframes scan { 0%,5%,30%,60% {transform:translateX(0);opacity:0} 6%,31%,61% {opacity:1} 11%,34%,65% {opacity:1;transform:translateX(152px)} 12%,35%,66%,100% {opacity:0;transform:translateX(152px);animation-timing-function:step-end} }
+    @keyframes progress { from {transform:scaleX(0)} to {transform:scaleX(1)} }
+    @keyframes chapter3 { 0% {opacity:0} 60%,100% {opacity:1} }
+    #paused:target ~ #movie *, #movie.seeking * { animation-play-state:paused !important }
+    #resume,#paused:target ~ #pause { display:none } #paused:target ~ #resume { display:inline }
+    a { cursor:pointer } a:hover rect,a:focus rect { fill:#d7e6ff;stroke:#587cc8 }
+    #timeline { cursor:pointer; touch-action:none; user-select:none; outline:none }
+    #thumb { pointer-events:none }
+    #timeline:hover #halo, #timeline:focus-visible #halo, #movie.seeking ~ #timeline #halo { opacity:.26 }
+    #timeline:focus-visible #rail { stroke:#447bdf; stroke-width:2 }
+    #movie.seeking ~ #timeline { cursor:grabbing }
+  ]]></style>
+  <defs>
+    <linearGradient id="terminal" x2=".85" y2="1"><stop stop-color="#192f49"/><stop offset="1" stop-color="#102239"/></linearGradient>
+    <linearGradient id="progressFill"><stop stop-color="#235de1"/><stop offset="1" stop-color="#1a93bb"/></linearGradient>
+    <pattern id="dots" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1.2" fill="#b5cce6"/></pattern>
+    <g id="arrow" class="wire"><path d="M0 0h29m-7-7 7 7-7 7"/></g>
+    <g id="packet"><circle r="12" fill="#2f71e5" opacity=".15"/><circle r="6" fill="#2565da"/></g>
+    <g id="sent"><circle r="12" fill="#17a988" opacity=".18"/><circle r="6" fill="#0daf89"/></g>
+    <g id="labelA"><text class="b" x="52" y="126">01　Text</text><text x="178" y="126">跨包识别标记</text><text class="mono sm end" x="482" y="126">00:00</text></g>
+    <g id="labelB"><text class="b" x="515" y="126">02　Tokens</text><text x="666" y="126">增量解码</text><text class="mono sm end" x="931" y="126">00:15</text></g>
+    <g id="labelC"><text class="b" x="965" y="126">03　DSML</text><text x="1101" y="126">工具调用与结束判定</text><text class="mono sm end" x="1548" y="126">00:30</text></g>
+    <g id="cards">
+      <rect x="52" y="253" width="380" height="412" rx="22" fill="#e6ebf1"/>
+      <rect x="484" y="253" width="592" height="412" rx="22" fill="#e6ebf1"/>
+      <rect x="52" y="248" width="380" height="412" rx="22" fill="white" stroke="#d5dfe9"/>
+      <rect x="484" y="248" width="592" height="412" rx="22" fill="white" stroke="#c5d7f0" stroke-width="2"/>
+      <rect x="1128" y="248" width="420" height="412" rx="22" fill="url(#terminal)"/>
+      <path d="M52 323H432 M484 323H1076 M512 487H1048" class="line"/>
+      <path d="M1128 323H1548" stroke="#364d66" stroke-width="1.5"/>
+      <g class="wire" color="#245fd6"><path d="M80 278h26v18H80z M85 272h16 M86 285h14 M86 290h9"/><path d="M514 276h25v22h-25z M520 270v6m7-6v6m7-6v6m-14 22v6m7-6v6m7-6v6m-26-22h6m-6 8h6m25-8h6m-6 8h6"/><rect x="522" y="283" width="9" height="8" rx="1"/></g>
+      <path d="M1156 278l9 9-9 9m15 0h13" class="wire" color="#70deca"/>
+      <text x="121" y="295" class="md b">InferenceChunk</text><text x="406" y="294" class="end sm dim">输入</text>
+      <text x="559" y="295" class="md b">StreamProcessor</text><text x="1048" y="294" class="end sm dim">处理</text>
+      <text x="1198" y="295" class="md b white">Chat Completions</text><text x="1521" y="294" class="end sm hint">输出</text>
+      <text x="1155" y="365" class="sm hint">按发送顺序累积显示 · 仅列关键字段</text>
+      <rect x="78" y="393" width="328" height="119" rx="14" fill="#eff5ff" stroke="#d5e4fc"/>
+      <use xlink:href="#arrow" x="443" y="454" color="#819dbd"/><use xlink:href="#arrow" x="1087" y="454" color="#819dbd"/>
+      <rect x="52" y="687" width="1496" height="124" rx="20" fill="#e7eef9"/>
+      <circle cx="99" cy="749" r="23" fill="#cfdef7"/>
+      <path class="wire" color="#235dc7" d="M89 749h19m-7-7 7 7-7 7"/>
+      <path d="M294 713V785" stroke="#c6d5ec" stroke-width="2"/>
+    </g>
+    <g id="waitBox">
+      <rect x="1155" y="458" width="365" height="132" rx="13" fill="#243e57" stroke="#456079" stroke-dasharray="6 6"/>
+      <path d="M1196 494v19m9-19v19" stroke="#ffcf75" stroke-width="5" stroke-linecap="round"/>
+      <text x="1227" y="512" class="md b gold">本包没有新输出</text><path d="M1195 550h282" stroke="#536578" stroke-width="5" stroke-linecap="round"/>
+    </g>
+    <g id="stopInput">
+      <text x="78" y="369" class="lg blue">Finish</text><text x="406" y="368" class="dim end sm">后端结束</text>
+      <text x="242" y="437" class="mono sm mid dim">finish_reason</text><text x="242" y="480" class="mono lg mid">Stop</text>
+      <text x="78" y="564" class="b">停止读取上游分片</text><text x="78" y="607" class="dim sm">先记录结束原因，再清空解析缓冲。</text>
+    </g>
+    <g id="aUsage">
+      <text x="1155" y="595" class="hint sm">finish_reason</text><text x="1520" y="595" class="end white">"stop"</text>
+      <path d="M1155 611H1520" stroke="#38536b"/><text x="1155" y="640" class="mint sm">usage</text><text x="1520" y="640" class="end white">12 + 7 = 19</text>
+    </g>
+    <g id="role"><text x="1155" y="417" class="hint">role</text><text x="1520" y="417" class="end white">"assistant"</text></g>
+    <g id="content4"><text x="1155" y="549" class="mint">content</text><text x="1520" y="549" class="end mint lg">"4"</text></g>
+    <g id="argPieces" class="mono">
+      <rect x="512" y="554" width="46" height="66" rx="9" fill="#ffebdf"/><rect x="565" y="554" width="115" height="66" rx="9" fill="#ffebdf"/>
+      <rect x="687" y="554" width="56" height="66" rx="9" fill="#ffebdf"/><rect x="750" y="554" width="49" height="66" rx="9" fill="#ffebdf"/>
+      <rect x="806" y="554" width="112" height="66" rx="9" fill="#ffd8c2"/><rect x="925" y="554" width="49" height="66" rx="9" fill="#ffebdf"/><rect x="981" y="554" width="67" height="66" rx="9" fill="#ffebdf"/>
+      <text x="535" y="595" class="mono mid tool lg">{</text><text x="622" y="595" class="mono mid tool md">"city"</text><text x="715" y="595" class="mono mid tool md">:␣</text>
+      <text x="774" y="595" class="mono mid tool lg">"</text><text x="862" y="595" class="mid tool md b">北京</text><text x="949" y="595" class="mono mid tool lg">"</text><text x="1014" y="595" class="mono mid tool lg">}</text>
+    </g>
+  </defs>
+  <rect width="1600" height="900" fill="#f4f7fb"/>
+  <rect x="1130" width="470" height="92" fill="url(#dots)" opacity=".45"/>
+  <rect x="52" y="32" width="54" height="54" rx="15" fill="#235ed8"/>
+  <g fill="none" stroke-linecap="round" stroke-width="4"><path d="M64 49h9c9 0 8 20 18 20h3M64 69h8c9 0 9-20 19-20h3" stroke="#a7f5db"/><path d="M64 59h30" stroke="white"/></g>
+  <text x="124" y="74" class="h1">StreamProcessor</text>
+  <path d="M504 42v35" stroke="#bed0e3" stroke-width="2"/>
+  <text x="529" y="71" class="lg">从推理分片到协议输出</text>
+  <rect x="1144" y="36" width="256" height="46" rx="23" fill="#f4f7fb"/>
+  <text id="durationLabel" x="1384" y="66" class="end sm dim">3 条独立请求　·　50 秒循环</text>
+  <g id="readout" display="none">
+    <text x="1134" y="66" class="end sm dim">点击或拖动进度条</text>
+    <text x="1378" y="67" class="mono end md"><tspan id="clock" class="blue b">00:00.0</tspan><tspan class="dim"> / 00:50</tspan></text>
+  </g>
+  <g opacity=".55"><use xlink:href="#labelA"/><use xlink:href="#labelB"/><use xlink:href="#labelC"/></g>
+  <rect id="track" x="52" y="145" width="1496" height="6" rx="3" fill="#d8e2ef"/>
+  <g id="paused"/><g id="play"/>
+  <g id="movie">
+    <g class="cut first" style="animation-name:text"><use xlink:href="#labelA"/></g>
+    <g class="cut" style="animation-name:tokens"><use xlink:href="#labelB"/></g>
+    <g class="cut" style="animation-name:chapter3"><use xlink:href="#labelC"/></g>
+    <g transform="translate(52 145)"><rect width="1496" height="6" rx="3" fill="url(#progressFill)" class="move" style="animation-name:progress"/></g>
+    <path d="M501 143v10M950 143v10" stroke="#f4f7fb" stroke-width="9"/>
+    <g class="cut first" style="animation-name:flow">
+      <use xlink:href="#cards"/>
+      <g transform="translate(434 454)"><g class="move" style="animation-name:leftIn"><use xlink:href="#packet"/></g></g>
+      <g transform="translate(1078 454)"><g class="move" style="animation-name:rightOut" opacity="0"><use xlink:href="#sent"/></g></g>
+      <g class="out"><use xlink:href="#role"/></g>
+      <g class="cut" style="animation-name:wait">
+        <use xlink:href="#waitBox"/>
+        <g class="move" style="animation-name:scan"><path d="M1195 550h124" stroke="#ffcf75" stroke-width="5" stroke-linecap="round"/></g>
+      </g>
+    </g>
+
+    <!-- 请求一：无 tokenizer，Text 的 token_count 来自后端。 -->
+    <g id="request-text" class="cut first" style="animation-name:text">
+      <text x="1548" y="212" class="end dim sm">请求 01　·　思考模式　·　未配置 tokenizer</text>
+      <g class="cut first" style="animation-name:ready">
+        <text x="52" y="215" class="h2">先发角色，再等第一段文本</text>
+        <text x="78" y="369" class="lg blue">Ready</text><text x="406" y="368" class="dim end sm">控制分片</text>
+        <text x="242" y="438" class="mono sm mid dim">prompt_tokens</text><text x="242" y="481" class="mono mid blue h2">12</text>
+        <text x="78" y="564" class="b">后端已就绪</text><text x="78" y="607" class="dim sm">这包只带元信息，不含生成文本。</text>
+        <text x="512" y="370" class="b">记录输入用量</text><text x="1048" y="369" class="end sm dim">跳过文本解析</text>
+        <rect x="512" y="397" width="536" height="64" rx="12" fill="#eef4fe"/>
+        <text x="780" y="437" class="mono mid blue md">prompt_usage  ←  12 tokens</text>
+        <text x="512" y="532" class="b">只启动一次</text><text x="1048" y="531" class="mono end sm dim">started = true</text>
+        <rect x="512" y="552" width="204" height="68" rx="12" fill="#eef4fe"/><text x="614" y="594" class="mono mid blue b">Start</text>
+        <use xlink:href="#arrow" x="739" y="587" color="#849ab7"/><rect x="790" y="552" width="258" height="68" rx="12" fill="#e2f7f1"/>
+        <text x="919" y="594" class="mono mid green">generate(Start)</text>
+        <g class="out"><text x="1155" y="469" class="lilac">reasoning_content</text><text x="1520" y="469" class="end lilac">""</text>
+          <text x="1155" y="521" class="mint">content</text><text x="1520" y="521" class="end mint">null</text></g>
+        <text x="1155" y="606" class="hint sm">首帧还没有正文。</text>
+        <text x="143" y="757" class="blue b">读图方式</text>
+        <text x="326" y="737" class="md b">从左往右读：后端送入一包，右侧可能新增零帧、一帧或多帧。</text>
+        <text x="326" y="778" class="dim">StreamProcessor 解析分片，ChunkGenerator 把内部事件转成协议帧。</text>
+      </g>
+      <g class="cut" style="animation-name:prefix">
+        <text x="52" y="215" class="h2">标记只到了一半，为什么连「先算」也没发？</text>
+        <text x="78" y="369" class="lg blue">Text · 1</text><text x="406" y="368" class="mono end sm dim">token_count: 4</text>
+        <text x="242" y="464" class="mono mid h2"><tspan class="purple">先算</tspan><tspan class="amber">&lt;/thi</tspan></text>
+        <text x="78" y="564" class="b">整包共 11 字节</text><text x="78" y="607" class="dim sm">「先算」占 6 字节，后缀占 5 字节。</text>
+        <text x="512" y="370" class="mono b">OutputParser.feed</text><text x="1048" y="369" class="end purple b">Reasoning</text>
+        <rect x="512" y="395" width="286" height="68" rx="11" fill="#f1ebff"/><text x="655" y="438" class="mid purple b">先算　·　已判定为思考</text>
+        <rect x="806" y="395" width="242" height="68" rx="11" fill="#fff2d9" stroke="#dfaa4b" stroke-dasharray="6 4"/><text x="927" y="438" class="mid amber b">&lt;/thi　·　待确认</text>
+        <text x="512" y="532" class="mono b">PendingOutput</text><text x="1048" y="531" class="end sm amber">保留整包</text>
+        <path d="M513 574v-15h285v15" stroke="#865dca" stroke-width="2" fill="none"/>
+        <rect x="512" y="580" width="536" height="42" rx="8" fill="#ffedc7"/><path d="M520 580h278v42H520q-8 0-8-8v-26q0-8 8-8" fill="#e7d9fb"/>
+        <text x="655" y="609" class="mono mid purple sm b">Reasoning · 6 B</text><text x="923" y="609" class="mono mid amber sm b">5 B</text>
+        <text x="143" y="757" class="blue b">暂存条件</text>
+        <text x="326" y="737" class="md b">最后一个动作只覆盖了包头的 6 字节，没覆盖完整分片。</text>
+        <text x="326" y="778" class="dim">PendingOutput 保留这段动作，等下一包确定它是继续延伸，还是切换成另一种动作。</text>
+      </g>
+      <g class="cut" style="animation-name:joined">
+        <text x="52" y="215" class="h2">下一包补齐标记，先发思考，再发正文</text>
+        <text x="78" y="369" class="lg blue">Text · 2</text><text x="406" y="368" class="mono end sm dim">token_count: 3</text>
+        <text x="242" y="464" class="mono mid h2"><tspan class="amber">nk&gt;</tspan><tspan class="green">4</tspan></text>
+        <text x="78" y="564" class="b">上一包的后缀还在</text><text x="78" y="607" class="mono dim">&lt;/thi  +  nk&gt;  →  &lt;/think&gt;</text>
+        <text x="512" y="370" class="mono b">OutputParser.feed</text><text x="1048" y="369" class="end b"><tspan class="purple">Reasoning</tspan> → <tspan class="green">Content</tspan></text>
+        <rect x="512" y="395" width="158" height="68" rx="11" fill="#f1ebff"/><text x="591" y="438" class="mid purple lg">先算</text>
+        <rect x="680" y="395" width="116" height="68" rx="11" fill="#fff2d9"/><text x="792" y="438" class="mono end amber lg">&lt;/thi</text>
+        <g class="move" style="animation-name:merge"><rect x="796" y="395" width="84" height="68" rx="11" fill="#fff2d9"/><text x="798" y="438" class="mono amber lg">nk&gt;</text>
+          <rect x="890" y="395" width="158" height="68" rx="11" fill="#def6ed"/><text x="969" y="438" class="mono mid green lg">4</text></g>
+        <text x="512" y="532" class="mono b">PendingOutput.apply_actions</text>
+        <rect x="512" y="552" width="158" height="68" rx="11" fill="#f1ebff"/><text x="591" y="594" class="mono mid purple b">Reasoning</text>
+        <rect x="680" y="552" width="200" height="68" rx="11" fill="#fff2d9"/><text x="780" y="594" class="mono mid amber b">Skip</text>
+        <rect x="890" y="552" width="158" height="68" rx="11" fill="#def6ed"/><text x="969" y="594" class="mono mid green b">Content</text>
+        <text x="143" y="757" class="blue b">一包多帧</text><text x="326" y="737" class="md b">动作从 Reasoning 切到 Skip，上一包里的「先算」现在可以发出了。</text>
+        <text x="326" y="778" class="dim">Skip 消耗完整的 &lt;/think&gt;，不生成协议帧。剩下的「4」单独作为正文发送。</text>
+      </g>
+      <g class="cut" style="animation-name:textEnd">
+        <text x="52" y="215" class="h2">最后处理残留字节，再发送结束帧</text><use xlink:href="#stopInput"/>
+        <text x="512" y="370" class="mono b">OutputParser.finish()</text><text x="1048" y="369" class="end dim sm">本例没有残留</text>
+        <rect x="512" y="395" width="536" height="68" rx="11" fill="#eef4fe"/><text x="780" y="438" class="mid blue b">后端 Stop　＋　无已命名工具　→　Stop</text>
+        <text x="512" y="532" class="mono b">OutputChunk::Finish</text><text x="1048" y="531" class="end sm dim">用量合并</text>
+        <text x="780" y="596" class="mid b lg"><tspan class="blue">12 输入</tspan>　+　<tspan class="green">7 输出</tspan>　=　19 tokens</text>
+        <text x="143" y="757" class="blue b">用量口径</text><text x="326" y="737" class="md b">输出用量是两个 Text 分片上报的 token_count 之和：4 + 3 = 7。</text>
+        <text x="326" y="778" class="dim">被跳过的标记仍计入输出用量。本条请求未配置 tokenizer，所以没有 reasoning_tokens 明细。</text>
+      </g>
+      <g class="out">
+        <g class="move" opacity="0" style="animation-name:reasonA"><text x="1155" y="473" class="lilac">reasoning_content</text><text x="1520" y="473" class="end lilac lg">"先算"</text></g>
+        <g class="move" opacity="0" style="animation-name:contentA"><use xlink:href="#content4"/></g>
+        <g class="move" opacity="0" style="animation-name:stopA"><use xlink:href="#aUsage"/></g>
+      </g>
+    </g>
+
+    <!-- 请求二：V4.1 原始 ID，包含普通拼写与词表中真正的特殊标记。 -->
+    <g id="request-tokens" class="cut" style="animation-name:tokens">
+      <text x="1548" y="212" class="end dim sm">请求 02　·　思考模式　·　DeepSeek V4.1 词表</text>
+      <g class="cut" style="animation-name:byteOne">
+        <text x="52" y="215" class="h2">一个 token 不一定能解出一个字</text>
+        <text x="78" y="369" class="lg blue">Tokens · 1</text><text x="406" y="368" class="mono end sm dim">token_ids</text>
+        <text x="242" y="464" class="mono mid h2 blue">[516]</text>
+        <text x="78" y="564" class="b">新请求，已发送 Start</text><text x="78" y="607" class="dim sm">本包只有「好」的前两个字节。</text>
+        <text x="512" y="370" class="mono b">StreamDecoder</text><text x="1048" y="369" class="end dim sm">UTF-8 · 缺少一个字节</text>
+        <rect x="512" y="395" width="168" height="68" rx="11" fill="#fff2d9"/><rect x="696" y="395" width="168" height="68" rx="11" fill="#fff2d9"/>
+        <rect x="880" y="395" width="168" height="68" rx="11" fill="#fffaf0" stroke="#c38a29" stroke-dasharray="6 5"/>
+        <text x="596" y="438" class="mono mid amber lg">E5</text><text x="780" y="438" class="mono mid amber lg">A5</text><text x="964" y="438" class="mono mid amber lg">??</text>
+        <text x="512" y="532" class="mono b">OutputPiece</text><text x="1048" y="531" class="end amber sm">0 个片段</text>
+        <rect x="512" y="552" width="536" height="68" rx="11" fill="#fff2d9"/><text x="780" y="595" class="mid amber b">保留 ID 516，等待下一个 token</text>
+        <text x="143" y="757" class="blue b">两种等待</text><text x="326" y="737" class="md b">上一幕等的是完整标记，这次等的是完整字符。</text>
+        <text x="326" y="778" class="dim">解码器还没交出文本，OutputParser 和 PendingOutput 都没有收到新片段。</text>
+      </g>
+      <g class="cut" style="animation-name:byteTwo">
+        <text x="52" y="215" class="h2">补齐最后一个字节，两个 ID 一起解出「好」</text>
+        <text x="78" y="369" class="lg blue">Tokens · 2</text><text x="406" y="368" class="mono end sm dim">token_ids</text>
+        <text x="242" y="464" class="mono mid h2 blue">[124]</text>
+        <text x="78" y="564" class="b">与缓冲中的 ID 合并</text><text x="78" y="607" class="mono dim">[516, 124]  →  "好"</text>
+        <text x="512" y="370" class="mono b">StreamDecoder</text><text x="1048" y="369" class="end dim sm">UTF-8 · 字符完整</text>
+        <rect x="512" y="395" width="168" height="68" rx="11" fill="#eef4fe"/><rect x="696" y="395" width="168" height="68" rx="11" fill="#eef4fe"/>
+        <text x="596" y="438" class="mono mid blue lg">E5</text><text x="780" y="438" class="mono mid blue lg">A5</text>
+        <g class="move" style="animation-name:merge"><rect x="880" y="395" width="168" height="68" rx="11" fill="#d8e8ff"/><text x="964" y="438" class="mono mid blue lg">BD</text></g>
+        <text x="512" y="532" class="mono b">OutputParser.feed</text><text x="1048" y="531" class="mono end sm dim">token_count: 2</text>
+        <rect x="512" y="552" width="244" height="68" rx="11" fill="#eef4fe"/><text x="634" y="594" class="mono mid blue">PlainTokens</text><use xlink:href="#arrow" x="771" y="585" color="#849ab7"/>
+        <rect x="817" y="552" width="231" height="68" rx="11" fill="#f1ebff"/><text x="932" y="594" class="mid purple b">Reasoning · 好</text>
+        <text x="143" y="757" class="blue b">增量解码</text><text x="326" y="737" class="md b">字符补齐后，解码器才交出第一个 OutputPiece。</text>
+        <text x="326" y="778" class="dim">这个片段含 1 个汉字，但要计入 2 个输出 token。当前仍处于思考阶段。</text>
+      </g>
+      <g class="cut" style="animation-name:plain">
+        <text x="52" y="215" class="h2">看起来像结束标记，却还是思考内容</text>
+        <text x="78" y="369" class="lg blue">Tokens · 3</text><text x="406" y="368" class="mono end sm dim">token_ids</text>
+        <text x="242" y="461" class="mono mid md blue b">[1718, 37947, 32]</text>
+        <text x="78" y="564" class="b">三个普通 token</text><text x="78" y="607" class="mono dim">"&lt;/"  +  "think"  +  "&gt;"</text>
+        <text x="512" y="370" class="mono b">StreamDecoder</text><text x="1048" y="369" class="mono end blue sm">PlainTokens</text>
+        <rect x="512" y="395" width="536" height="68" rx="11" fill="#eef4fe"/><text x="780" y="438" class="mono mid blue lg">&lt;/think&gt;</text>
+        <text x="512" y="532" class="mono b">OutputParser.feed</text><text x="1048" y="531" class="end sm purple">不切换阶段</text>
+        <rect x="512" y="552" width="536" height="68" rx="11" fill="#f1ebff"/><text x="780" y="595" class="mono mid purple b">Reasoning  →  Reasoning</text>
+        <text x="143" y="757" class="blue b">按来源判断</text><text x="326" y="737" class="md b">普通 ID 拼出的 &lt;/think&gt; 是字面文本，不是控制信号。</text>
+        <text x="326" y="778" class="dim">Tokens 路径保留来源信息。右侧新增的是第二帧 reasoning_content，标记本身也会发给调用方。</text>
+      </g>
+      <g class="cut" style="animation-name:special">
+        <text x="52" y="215" class="h2">同样的拼写，特殊 ID 才会结束思考</text>
+        <text x="78" y="369" class="lg blue">Tokens · 4</text><text x="406" y="368" class="mono end sm dim">token_ids</text>
+        <text x="242" y="461" class="mono mid lg blue">[128822, 22]</text>
+        <text x="78" y="564" class="b">本包解出两个片段</text><text x="78" y="607" class="mono dim">"&lt;/think&gt;"  +  "4"</text>
+        <text x="512" y="370" class="mono b">StreamDecoder</text><text x="1048" y="369" class="end sm dim">特殊 token 单独成段</text>
+        <rect x="512" y="395" width="307" height="68" rx="11" fill="#fff2d9"/><text x="665" y="437" class="mono mid amber b">SpecialToken</text>
+        <rect x="831" y="395" width="217" height="68" rx="11" fill="#eef4fe"/><text x="939" y="437" class="mono mid blue b">PlainTokens</text>
+        <text x="512" y="532" class="mono b">OutputParser.feed</text><text x="1048" y="531" class="end b"><tspan class="purple">Reasoning</tspan> → <tspan class="green">Content</tspan></text>
+        <rect x="512" y="552" width="307" height="68" rx="11" fill="#fff2d9"/><text x="665" y="595" class="mono mid amber b">Skip · &lt;/think&gt;</text>
+        <rect x="831" y="552" width="217" height="68" rx="11" fill="#def6ed"/><text x="939" y="595" class="mono mid green b">Content · 4</text>
+        <text x="143" y="757" class="blue b">特殊标记</text><text x="326" y="737" class="md b">ID 128822 在这份词表里代表真正的思考结束标记，匹配后跳过它。</text>
+        <text x="326" y="778" class="dim">下一个 ID 22 解出「4」。解析器已切换到 Content，因此这次输出的是正文。</text>
+      </g>
+      <g class="cut" style="animation-name:tokenEnd">
+        <text x="52" y="215" class="h2">输出用量按片段累计，思考用量重新编码</text><use xlink:href="#stopInput"/>
+        <text x="512" y="370" class="mono b">completion_tokens</text><text x="1048" y="369" class="end dim sm">所有已解码片段</text>
+        <rect x="512" y="395" width="536" height="68" rx="11" fill="#eef4fe"/><text x="780" y="437" class="mono mid blue lg">2 + 3 + 1 + 1 = 7</text>
+        <text x="512" y="532" class="mono b">reasoning_tokens</text><text x="1048" y="531" class="end dim sm">仅重新编码思考文本</text>
+        <rect x="512" y="552" width="536" height="68" rx="11" fill="#f1ebff"/><text x="780" y="594" class="mono mid purple b">"好&lt;/think&gt;"  →  2 tokens</text>
+        <text x="143" y="757" class="blue b">计数差异</text><text x="326" y="737" class="md b">生成思考文本用了 5 个普通 ID，但整段重新编码只得到 2 个 ID。</text>
+        <text x="326" y="778" class="dim">reasoning_tokens 是明细，不再加到总量。最终仍是 12 个输入 token 加 7 个输出 token。</text>
+      </g>
+      <g class="out">
+        <g class="move" opacity="0" style="animation-name:good"><text x="1155" y="463" class="lilac">reasoning_content</text><text x="1520" y="463" class="end lilac">"好"</text></g>
+        <g class="move" opacity="0" style="animation-name:literal"><text x="1155" y="506" class="lilac">reasoning_content</text><text x="1520" y="506" class="end lilac">"&lt;/think&gt;"</text></g>
+        <g class="move" opacity="0" style="animation-name:contentB"><use xlink:href="#content4"/></g>
+        <g class="move" opacity="0" style="animation-name:stopB"><use xlink:href="#aUsage"/></g>
+      </g>
+    </g>
+
+    <!-- 请求三：DSML 属于 Text 负载，工具调用名称确定后才发送首个工具增量。 -->
+    <g id="request-dsml" class="cut" style="animation-name:tools">
+      <text x="1548" y="212" class="end dim sm">请求 03　·　关闭思考　·　开启工具解析</text>
+      <g class="cut" style="animation-name:nameStart">
+        <text x="52" y="215" class="h2">识别出工具调用，先等工具名完整</text>
+        <text x="78" y="369" class="lg blue">Text · 1</text><text x="406" y="368" class="mono end sm dim">token_count: 14</text>
+        <text x="92" y="439" class="mono sm blue">&lt;｜DSML｜tool_calls&gt;</text><text x="92" y="480" class="mono sm blue">&lt;｜DSML｜invoke name="<tspan class="tool b">wea</tspan></text>
+        <text x="78" y="564" class="b">新请求，已发送 Start</text><text x="78" y="607" class="dim sm">工具名的右引号还没有到。</text>
+        <text x="512" y="370" class="mono b">OutputParser.feed</text><text x="1048" y="369" class="end tool sm">进入工具调用</text>
+        <rect x="512" y="395" width="536" height="68" rx="11" fill="#ffebdf"/><text x="780" y="438" class="mono mid tool b">ToolCallBegin  →  ToolName</text>
+        <text x="512" y="532" class="mono b">PendingOutput</text><text x="1048" y="531" class="end sm amber">工具名未闭合</text>
+        <rect x="512" y="552" width="536" height="68" rx="11" fill="#fff2d9"/><text x="780" y="595" class="mono mid amber b">tool_name_buffer = "wea"</text>
+        <text x="143" y="757" class="blue b">内部事件</text><text x="326" y="737" class="md b">ToolCallBegin 只通知生成器进入工具调用，不直接生成 Chat Completions 帧。</text>
+        <text x="326" y="778" class="dim">此时还不能给调用方发送半个工具名。处理器继续读取下一包。</text>
+      </g>
+      <g class="cut" style="animation-name:nameEnd">
+        <text x="52" y="215" class="h2">工具名闭合，发出第一帧 tool_calls</text>
+        <text x="78" y="369" class="lg blue">Text · 2</text><text x="406" y="368" class="mono end sm dim">token_count: 2</text>
+        <text x="242" y="464" class="mono mid h2"><tspan class="tool">ther</tspan><tspan class="blue">"&gt;</tspan></text>
+        <text x="78" y="564" class="b">右引号结束工具名</text><text x="78" y="607" class="mono dim">"wea" + "ther"</text>
+        <text x="512" y="370" class="mono b">PendingOutput</text><text x="1048" y="369" class="mono end sm tool">ToolNameEnd</text>
+        <rect x="512" y="395" width="536" height="68" rx="11" fill="#ffebdf"/><text x="772" y="439" class="mono end tool h2">wea</text><g class="move" style="animation-name:merge"><text x="772" y="439" class="mono tool h2">ther</text></g>
+        <text x="512" y="532" class="mono b">ToolCallNamed</text><text x="1048" y="531" class="mono end sm dim">has_tool_calls = true</text>
+        <rect x="512" y="552" width="536" height="68" rx="11" fill="#ffebdf"/><text x="780" y="595" class="mid tool b">分配调用 ID 和索引 0，参数先置为空串</text>
+        <text x="143" y="757" class="blue b">分配索引</text><text x="326" y="737" class="md b">生成器收到 ToolCallNamed，才为 weather 创建工具调用。</text>
+        <text x="326" y="778" class="dim">后续参数增量沿用 index = 0。即使拆成多帧，调用方也能把它们归到同一次调用。</text>
+      </g>
+      <g class="cut" style="animation-name:args">
+        <text x="52" y="215" class="h2">同一包参数，拆成七帧 JSON 文本</text>
+        <text x="78" y="369" class="lg blue">Text · 3</text><text x="406" y="368" class="mono end sm dim">token_count: 27</text>
+        <text x="94" y="427" class="mono sm blue">&lt;｜DSML｜parameter</text><text x="94" y="460" class="mono sm blue">name="city" string="true"&gt;</text><text x="94" y="492" class="mono sm tool b">北京&lt;/｜DSML｜parameter&gt;</text>
+        <text x="78" y="564" class="b">上方仅摘录参数部分</text><text x="78" y="607" class="dim sm">本包还关闭了 invoke 和 tool_calls。</text>
+        <text x="512" y="370" class="mono b">OutputParser.feed</text><text x="1048" y="369" class="end tool sm">参数名 + 字符串值</text>
+        <rect x="512" y="395" width="536" height="68" rx="11" fill="#ffebdf"/><text x="780" y="438" class="mid tool b">city　→　字符串「北京」　→　补齐引号</text>
+        <text x="512" y="532" class="mono b">ToolCallArgumentsDelta</text><text x="1048" y="531" class="end sm dim">每格一帧</text>
+        <use xlink:href="#argPieces"/>
+        <text x="143" y="757" class="blue b">参数拼接</text><text x="326" y="737" class="md b">右栏展示调用方逐帧拼接的 arguments。单独一帧通常不是完整 JSON。</text>
+        <text x="326" y="778" class="dim">花括号、键名、冒号和空格、引号、参数值分别输出。图中的 ␣ 表示一个空格。</text>
+      </g>
+      <g class="cut" style="animation-name:toolEnd">
+        <text x="52" y="215" class="h2">后端仍然报 Stop，为什么这次返回 tool_calls？</text><use xlink:href="#stopInput"/>
+        <text x="512" y="370" class="b">收到 Finish 的那一刻</text><text x="1048" y="369" class="end sm dim">先记录，再冲刷</text>
+        <rect x="512" y="395" width="536" height="68" rx="11" fill="#ffebdf"/><text x="780" y="437" class="mono mid tool b">had_tool_calls_at_finish = true</text>
+        <text x="512" y="532" class="mono b">OutputParser.finish()</text><text x="1048" y="531" class="end sm dim">然后决定结束原因</text>
+        <rect x="512" y="552" width="536" height="68" rx="11" fill="#ffebdf"/><text x="780" y="595" class="mid tool b">Stop　＋　已命名工具　→　ToolCalls</text>
+        <text x="143" y="757" class="blue b">判定时点</text><text x="326" y="737" class="md b">处理器看的是后端停止时是否已有命名工具，不是最后冲刷完成后的状态。</text>
+        <text x="326" y="778" class="dim">只有后端原因是 Stop 时才会这样改写。若因长度截断，即便已有工具名，仍返回 length。</text>
+      </g>
+      <g class="out">
+        <g class="move" opacity="0" style="animation-name:toolName"><text x="1155" y="459" class="peach">tool_calls[0].function</text>
+          <text x="1176" y="498" class="hint">name</text><text x="1520" y="498" class="end peach">"weather"</text><text x="1176" y="535" class="hint">arguments</text></g>
+        <g class="cut" style="animation-name:emptyArgs"><text x="1520" y="535" class="end peach">""</text></g>
+        <text id="arguments" x="1176" y="571" class="peach lg" xml:space="preserve"><tspan class="cut" style="animation-name:objectOpen">{</tspan><tspan class="cut" style="animation-name:argKey">"city"</tspan><tspan class="cut" style="animation-name:keySeparator">: </tspan><tspan class="cut" style="animation-name:stringOpen">"</tspan><tspan class="cut" style="animation-name:argValue">北京</tspan><tspan class="cut" style="animation-name:stringClose">"</tspan><tspan class="cut" style="animation-name:objectClose">}</tspan></text>
+        <g class="move" opacity="0" style="animation-name:stopC"><path d="M1155 585H1520" stroke="#38536b"/><text x="1155" y="612" class="hint sm">finish_reason</text><text x="1520" y="612" class="end peach">"tool_calls"</text>
+          <text x="1155" y="643" class="mint sm">usage</text><text x="1520" y="643" class="end white">12 + 43 = 55</text></g>
+      </g>
+    </g>
+
+    <!-- 结尾按实际分支优先级排列，错误分支不走正常收尾。 -->
+    <g id="finish-rules" class="cut" style="animation-name:summary">
+      <text x="52" y="215" class="h2">一条流如何结束？</text><text x="1548" y="212" class="end dim sm">正常结束先冲刷解析器，再发送 Finish 和 usage</text>
+      <rect x="52" y="248" width="1496" height="414" rx="22" fill="white" stroke="#d5dfe9"/>
+      <path d="M74 248h1452q22 0 22 22v49H52v-49q0-22 22-22" fill="#1a304a"/>
+      <text x="84" y="293" class="white b">停止条件</text><text x="708" y="293" class="white b">内部 FinishReason</text><text x="1128" y="293" class="white mono b">Chat · finish_reason</text>
+      <path d="M52 385H1548M52 453H1548M52 521H1548M52 589H1548M673 320V662M1092 320V662" class="line"/>
+      <text x="84" y="360" class="b">命中停用词，提前停止读取</text><text x="708" y="360" class="mono amber">StopSequence</text><text x="1128" y="360" class="mono b green">"stop"</text>
+      <text x="84" y="428" class="b">收到 Stop 时已有命名工具</text><text x="708" y="428" class="mono tool">ToolCalls</text><text x="1128" y="428" class="mono b tool">"tool_calls"</text>
+      <text x="84" y="496" class="b">普通 Stop，或上游未发 Finish 就结束</text><text x="708" y="496" class="mono">Stop / EndOfStream</text><text x="1128" y="496" class="mono b green">"stop"</text>
+      <text x="84" y="564" class="b">达到长度上限，包括工具参数被截断</text><text x="708" y="564" class="mono">Length</text><text x="1128" y="564" class="mono b blue">"length"</text>
+      <text x="84" y="632" class="b">后端报告内容过滤</text><text x="708" y="632" class="mono">ContentFilter</text><text x="1128" y="632" class="mono b blue">"content_filter"</text>
+      <rect x="52" y="687" width="1496" height="124" rx="20" fill="#ffefdf"/>
+      <circle cx="99" cy="749" r="22" fill="#ffd7bc"/><path d="M99 738v13m0 8v1" stroke="#a14426" stroke-linecap="round" stroke-width="4"/>
+      <text x="143" y="757" class="tool b">异常退出</text><path d="M294 713V785" stroke="#edc6ab" stroke-width="2"/>
+      <text x="326" y="737" class="md b">Tokens 缺少 tokenizer，或解码失败时，直接返回 Err(StreamError)。</text>
+      <text x="326" y="778" class="dim">错误分支不会再生成正常结束帧，也不会发送最终 usage。</text>
+    </g>
+  </g>
+  <g class="sm">
+    <text x="52" y="862" class="sm dim"><tspan class="b">deepseek-recipe</tspan><tspan>　/　src/stream/processor.rs</tspan></text>
+    <circle cx="630" cy="854" r="6" fill="#8553c5"/><text x="645" y="862" class="sm dim">思考</text><circle cx="729" cy="854" r="6" fill="#068872"/><text x="744" y="862" class="sm dim">正文</text>
+    <circle cx="828" cy="854" r="6" fill="#db9327"/><text x="843" y="862" class="sm dim">暂存或跳过</text><circle cx="985" cy="854" r="6" fill="#d76836"/><text x="1000" y="862" class="sm dim">工具</text>
+    <text x="1548" y="862" class="end sm dim">按事件顺序演示，非真实耗时</text>
+  </g>
+  <g id="timeline" display="none" role="slider" tabindex="0" aria-label="播放时间，方向键调整半秒，Home 回到开头，End 跳到结尾" aria-valuemin="0" aria-valuemax="50" aria-valuenow="0">
+    <rect id="rail" x="34" y="129" width="1532" height="42" rx="16" fill="transparent"/>
+    <g id="thumb" transform="translate(52 148)">
+      <circle id="halo" r="18" fill="#225fd8" opacity=".12"/>
+      <circle r="10" fill="#225fd8" stroke="white" stroke-width="3"/>
+    </g>
+  </g>
+  <a id="pause" xlink:href="#paused" aria-label="暂停动画"><rect x="1410" y="36" width="138" height="46" rx="23" fill="#e3ecfe" stroke="#c3d7f9"/><path d="M1445 51v16m8-16v16" stroke="#215bd3" stroke-width="4" stroke-linecap="round"/><text x="1470" y="66" class="blue sm b">暂停</text></a>
+  <a id="resume" xlink:href="#play" aria-label="继续播放"><rect x="1410" y="36" width="138" height="46" rx="23" fill="#e3ecfe" stroke="#c3d7f9"/><path d="M1443 49v20l15-10z" fill="#215bd3"/><text x="1470" y="66" class="blue sm b">继续</text></a>
+  <script><![CDATA[
+    (() => {
+      const byId = id => document.getElementById(id);
+      const movie = byId('movie');
+      const animations = movie.getAnimations?.({subtree: true});
+      const progress = animations?.find(a => a.animationName === 'progress');
+      if (!progress) return;
+
+      const duration = progress.effect.getTiming().duration;
+      const slider = byId('timeline');
+      const track = byId('track');
+      const thumb = byId('thumb');
+      const clock = byId('clock');
+      let pointer = null;
+      let frame;
+      function time() {
+        const ms = Math.round(progress.currentTime % duration);
+        return ms >= duration - 1 ? duration : ms;
+      }
+
+      // 直接读取 CSS 的进度，不启动第二套计时器。
+      function render() {
+        const ms = time();
+        const x = track.x.baseVal.value + track.width.baseVal.value * ms / duration;
+        thumb.setAttribute('transform', `translate(${x} 148)`);
+        const seconds = Math.floor(ms / 100) / 10;
+        const label = '00:' + seconds.toFixed(1).padStart(4, '0');
+        if (label !== clock.textContent) {
+          clock.textContent = label;
+          slider.setAttribute('aria-valuenow', seconds);
+          slider.setAttribute('aria-valuetext', seconds + ' 秒');
+        }
+      }
+      function refresh() {
+        cancelAnimationFrame(frame);
+        render();
+        if (progress.playState === 'running') frame = requestAnimationFrame(refresh);
+      }
+      function seek(ms) {
+        // 无限循环的 50 秒整是下一轮首帧，拖到最右边时保留上一轮末帧。
+        const target = Math.max(0, Math.min(duration - 1, Math.round(ms)));
+        for (const animation of animations) animation.currentTime = target;
+        render();
+      }
+      function scrub(event) {
+        if (event.pointerId !== pointer) return;
+        const {left, width} = track.getBoundingClientRect();
+        seek((event.clientX - left) / width * duration);
+      }
+      slider.addEventListener('pointerdown', event => {
+        if (event.button !== 0 || pointer !== null) return;
+        event.preventDefault();
+        slider.focus({preventScroll: true});
+        slider.setPointerCapture(event.pointerId);
+        pointer = event.pointerId;
+        movie.classList.add('seeking');
+        scrub(event);
+      });
+      slider.addEventListener('pointermove', scrub);
+      slider.addEventListener('pointerup', scrub);
+      // 抬手或系统取消触控均会释放捕获。移除临时暂停后仍由原来的暂停按钮决定状态。
+      slider.addEventListener('lostpointercapture', event => {
+        if (event.pointerId !== pointer) return;
+        pointer = null;
+        movie.classList.remove('seeking');
+        refresh();
+      });
+      slider.addEventListener('keydown', event => {
+        const ms = time();
+        const targets = {ArrowLeft: ms - 500, ArrowDown: ms - 500, ArrowRight: ms + 500,
+                         ArrowUp: ms + 500, Home: 0, End: duration};
+        if (!(event.key in targets)) return;
+        event.preventDefault();
+        seek(targets[event.key]);
+      });
+      byId('durationLabel').setAttribute('display', 'none');
+      byId('readout').removeAttribute('display');
+      slider.removeAttribute('display');
+      window.addEventListener('hashchange', () => {
+        // 快速跳转后立即暂停时，让所有轨道停在同一帧。
+        if (location.hash === '#paused') seek(time());
+        refresh();
+      });
+      refresh();
+    })();
+  ]]></script>
+</svg>

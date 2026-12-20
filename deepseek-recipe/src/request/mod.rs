@@ -11,8 +11,8 @@ use crate::stream::ParsingOptions;
 
 pub use crate::protocol::reasoning::{RequestReasoningEffort, ThinkingType};
 pub use options::{
-    ConversionOptions, DEFAULT_MAX_TOKENS_UPPER_BOUND, ModelVersion, ReasoningContentBehavior,
-    WebSearchBehavior,
+    ConversionOptions, ModelVersion, ReasoningContentBehavior, WebSearchBehavior,
+    DEFAULT_MAX_TOKENS_UPPER_BOUND,
 };
 
 mod options;
@@ -235,21 +235,38 @@ impl ConversationRequest {
     }
 }
 
-/// Convert protocol input into a shared conversation request.
+/// 协议请求的统一入口：将各协议的输入转换为共享的对话请求，并提供生成该协议
+/// 响应的工具。
+///
+/// 目前由 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages
+/// 三种请求类型实现。泛型函数可以限定 `T: ProtocolRequest` 而同时支持这三种
+/// 协议：先用 [`convert`](Self::convert) 完成校验与规范化，再用
+/// [`chunk_generator`](Self::chunk_generator) 构造与 [`StreamProcessor`] 配套的
+/// chunk 生成器。
+///
+/// [`StreamProcessor`]: crate::stream::StreamProcessor
 pub trait ProtocolRequest: 'static + Send + Sync {
+    /// 与该请求对应的协议响应类型，提供响应的 chunk 生成器与累计能力。
     type Response: ProtocolResponse;
 
-    /// Validate and convert the protocol's supported request fields.
+    /// 校验并转换该协议支持的请求字段，得到与协议无关的
+    /// [`ConversationRequest`]。
+    ///
+    /// 仅接受该协议支持且合法范围内的字段；未能支持的字段会被拒绝，而不会
+    /// 静默忽略。
     ///
     /// # Errors
     ///
-    /// Returns [`ConversionError::BadRequest`] for invalid or unsupported input, or
-    /// [`ConversionError::Internal`] if an internal conversion step fails.
+    /// 输入非法或使用了不支持的字段时返回 [`ConversionError::BadRequest`]；
+    /// 内部转换步骤失败时返回 [`ConversionError::Internal`]。
     fn convert(self, options: ConversionOptions) -> Result<ConversationRequest, ConversionError>;
 
-    /// Construct this protocol's chunk generator from the resolved settings of
-    /// `request`. `response_id` identifies the response, and `model` is the
-    /// model name that the response reports.
+    /// 根据 `request` 解析得到的设置，构造该协议的 chunk 生成器。
+    ///
+    /// `request` 是 [`convert`](Self::convert) 产出的共享对话请求，其解析选项、
+    /// 思考模式与工具定义等会决定生成器的输出；`response_id` 用于标识本次响应，
+    /// `model` 是响应中上报的模型名。生成的 chunk 生成器可交给
+    /// [`StreamProcessor`](crate::stream::StreamProcessor) 消费推理输出。
     fn chunk_generator(
         request: &ConversationRequest,
         response_id: String,

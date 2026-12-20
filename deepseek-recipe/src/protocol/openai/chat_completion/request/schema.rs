@@ -4,13 +4,20 @@ use serde::Deserialize;
 
 pub use crate::protocol::reasoning::{RequestReasoningEffort, ThinkingType};
 
-/// A Chat Completions request. Unknown fields are ignored.
+/// OpenAI Chat Completions 协议请求，未知字段会被忽略。
 ///
-/// Conversion resolves the model version through
-/// [`ConversionOptions::model_versions_by_name`]; inference execution and tool
-/// execution belong to the caller. Client tools, historical tool calls, and
-/// image blocks are supported. Server tools are rejected by this adapter.
-/// Constrained decoding belongs to the caller.
+/// 它是 [`ProtocolRequest`](crate::request::ProtocolRequest) 在 Chat Completions
+/// 协议下的实现：由 `convert` 校验后转换为与协议无关的
+/// `ConversationRequest`。
+///
+/// - 转换时通过
+///   [`ConversionOptions::model_versions_by_name`] 按 `model` 名称解析模型版本；
+/// - 推理执行和工具执行由调用方负责，本适配层只负责请求的校验与转换；
+/// - 支持客户端工具、历史工具调用和图片块；
+/// - 拒绝服务端工具（server tools）；
+/// - 受约束解码（constrained decoding）由调用方处理；
+/// - `frequency_penalty`、`presence_penalty`、`parallel_tool_calls`、
+///   `n`、`logprobs`/`top_logprobs` 等字段会按各自规则校验或忽略。
 ///
 /// [`ConversionOptions::model_versions_by_name`]:
 ///     crate::request::ConversionOptions::model_versions_by_name
